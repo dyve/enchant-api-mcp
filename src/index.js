@@ -2,9 +2,12 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { readFileSync, statSync } from "fs";
+import { createRequire } from "module";
 import { homedir } from "os";
 import { join } from "path";
 import { z } from "zod";
+
+const { version: VERSION } = createRequire(import.meta.url)("../package.json");
 
 // ── CONFIG ────────────────────────────────────────────────────────────────────
 // Reads credentials from ~/.enchant-api-mcp.env (KEY=VALUE format) if env vars are
@@ -124,11 +127,55 @@ function wrapPaginated(items, { page = 1, perPage = null } = {}) {
 
 const server = new McpServer({
   name: "enchant",
-  version: "1.0.0",
+  version: VERSION,
 });
 
+// Behavioural hints published with each tool. Hosts use readOnlyHint to decide
+// what may run without prompting the user, so a missing entry must fail loudly
+// rather than default to something permissive — addTool throws when a tool is
+// registered without being classified here.
+//
+// destructiveHint marks calls whose effect cannot be taken back from this API:
+// overwrites, removals, and create_reply, which sends mail to a real customer.
+const ANNOTATIONS = {
+  // Read-only. Kept in step with README's permissions block by permissions-doc.test.js.
+  get_me:               { readOnlyHint: true },
+  list_users:           { readOnlyHint: true },
+  list_inboxes:         { readOnlyHint: true },
+  list_labels:          { readOnlyHint: true },
+  list_tickets:         { readOnlyHint: true },
+  get_ticket:           { readOnlyHint: true },
+  list_messages:        { readOnlyHint: true },
+  list_customers:       { readOnlyHint: true },
+  get_customer:         { readOnlyHint: true },
+  get_attachment:       { readOnlyHint: true },
+
+  // Writes.
+  create_ticket:        { destructiveHint: false, idempotentHint: false },
+  update_ticket:        { destructiveHint: true,  idempotentHint: true  },
+  add_ticket_labels:    { destructiveHint: false, idempotentHint: true  },
+  remove_ticket_labels: { destructiveHint: true,  idempotentHint: true  },
+  create_note:          { destructiveHint: false, idempotentHint: false },
+  create_reply:         { destructiveHint: true,  idempotentHint: false },
+  create_inbound_reply: { destructiveHint: false, idempotentHint: false },
+  create_customer:      { destructiveHint: false, idempotentHint: false },
+  update_customer:      { destructiveHint: true,  idempotentHint: true  },
+  create_contact:       { destructiveHint: false, idempotentHint: false },
+  delete_contact:       { destructiveHint: true,  idempotentHint: true  },
+  upload_attachment:    { destructiveHint: false, idempotentHint: false },
+};
+
 function addTool(name, description, schema, handler) {
-  server.tool(name, description, schema, async (args) => {
+  const annotations = ANNOTATIONS[name];
+  if (!annotations) {
+    throw new Error(`Tool "${name}" has no entry in ANNOTATIONS — classify it before registering.`);
+  }
+  // Every tool reaches the Enchant API over the network.
+  server.registerTool(name, {
+    description,
+    inputSchema: schema,
+    annotations: { openWorldHint: true, ...annotations },
+  }, async (args) => {
     try {
       return await handler(args);
     } catch (e) {
@@ -142,34 +189,39 @@ function addTool(name, description, schema, handler) {
   });
 }
 
-// ── STARTUP: RESOLVE CURRENT USER ─────────────────────────────────────────────
-// Fetches users once at startup; fails if ENCHANT_USER_EMAIL doesn't match any user.
-// ME is available to all tools for defaulting user_id on message creation.
+// ── CURRENT USER ──────────────────────────────────────────────────────────────
+// Resolved from ENCHANT_USER_EMAIL on first use and cached, so that startup stays
+// offline: a network call before server.connect() below would let a slow or
+// unreachable Enchant trip the host's startup timeout, which surfaces to the user
+// as nothing more useful than "Connection closed".
+//
+// A failed lookup clears the cache so the next tool call retries rather than
+// leaving the server permanently broken after one blip.
 
-let ME;
-{
-  let allUsers;
-  try {
-    allUsers = await enchantFetch("GET", "/users");
-  } catch (e) {
-    console.error(`Failed to fetch users from Enchant: ${e.message}`);
-    process.exit(1);
+let mePromise = null;
+
+function getMe() {
+  mePromise ??= resolveMe().catch((e) => { mePromise = null; throw e; });
+  return mePromise;
+}
+
+async function resolveMe() {
+  const allUsers = await enchantFetch("GET", "/users");
+  const me = (allUsers || []).find(u => u.email === ENCHANT_USER_EMAIL);
+  if (!me) {
+    const known = (allUsers || []).map(u => u.email).join(", ") || "(none)";
+    throw new Error(`ENCHANT_USER_EMAIL "${ENCHANT_USER_EMAIL}" not found in Enchant. Known users: ${known}`);
   }
-  ME = (allUsers || []).find(u => u.email === ENCHANT_USER_EMAIL);
-  if (!ME) {
-    const known = (allUsers || []).map(u => u.email).join(", ");
-    console.error(`ENCHANT_USER_EMAIL "${ENCHANT_USER_EMAIL}" not found in Enchant. Known users: ${known}`);
-    process.exit(1);
-  }
+  return me;
 }
 
 // ── TOOLS: IDENTITY ───────────────────────────────────────────────────────────
 
 addTool(
   "get_me",
-  "Get the current authenticated user (resolved at startup from ENCHANT_USER_EMAIL).",
+  "Get the current authenticated user (resolved from ENCHANT_USER_EMAIL).",
   {},
-  async () => ok(ME),
+  async () => ok(await getMe()),
 );
 
 addTool(
@@ -282,7 +334,7 @@ addTool(
     const body = {
       type: type ?? "email",
       subject,
-      user_id: user_id ?? ME.id,
+      user_id: user_id ?? (await getMe()).id,
       inbox_id,
       ...(customer_id && { customer_id }),
       ...(customer   && { customer }),
@@ -345,7 +397,7 @@ addTool(
   async ({ ticket_id, body, htmlized = false, user_id, attachment_ids }) => {
     const msgBody = {
       type: "note",
-      user_id: user_id ?? ME.id,
+      user_id: user_id ?? (await getMe()).id,
       body,
       htmlized,
       ...(attachment_ids && { attachment_ids }),
@@ -370,7 +422,7 @@ addTool(
     const msgBody = {
       type: "reply",
       direction: "out",
-      user_id: user_id ?? ME.id,
+      user_id: user_id ?? (await getMe()).id,
       to,
       body,
       htmlized,

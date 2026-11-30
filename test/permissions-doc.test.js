@@ -22,6 +22,18 @@ function registeredTools() {
   return new Set([...src.matchAll(/addTool\(\s*\n\s*"([a-z_]+)"/g)].map(m => m[1]));
 }
 
+// Maps tool name -> whether it declares readOnlyHint, parsed out of the
+// ANNOTATIONS table in src/index.js.
+function annotatedTools() {
+  const src = readFileSync(join(ROOT, "src/index.js"), "utf8");
+  const block = src.match(/const ANNOTATIONS = \{\n([\s\S]*?)\n\};/);
+  assert.ok(block, "could not find the ANNOTATIONS table in src/index.js");
+  const entries = [...block[1].matchAll(/^\s*([a-z_]+):\s*\{([^}]*)\}/gm)]
+    .map(m => [m[1], /readOnlyHint:\s*true/.test(m[2])]);
+  assert.ok(entries.length > 0, "parsed no ANNOTATIONS entries — parser is broken");
+  return new Map(entries);
+}
+
 function documentedPermissions() {
   const md = readFileSync(join(ROOT, "README.md"), "utf8");
   const block = [...md.matchAll(/```json\n([\s\S]*?)```/g)]
@@ -68,4 +80,30 @@ test("READ_TOOLS matches the set of tools this repo treats as read-only", () => 
   // and to the README allow list together.
   const { allow } = documentedPermissions();
   assert.deepEqual(allow.slice().sort(), READ_TOOLS.slice().sort());
+});
+
+test("every registered tool is classified in ANNOTATIONS", () => {
+  // addTool throws at registration time on a missing entry, so this only fails
+  // for tools the live smoke test never reaches. Checked offline as well because
+  // that test skips without credentials.
+  const registered = registeredTools();
+  const annotated = new Set(annotatedTools().keys());
+  assert.deepEqual(
+    [...registered].filter(t => !annotated.has(t)).sort(), [],
+    "registered without an ANNOTATIONS entry",
+  );
+  assert.deepEqual(
+    [...annotated].filter(t => !registered.has(t)).sort(), [],
+    "listed in ANNOTATIONS but no longer registered",
+  );
+});
+
+test("readOnlyHint is set on exactly the read-only tools", () => {
+  // A write tool marked read-only would invite hosts to run it unprompted, so
+  // this must stay pinned to the same list the README allowlist is built from.
+  const readOnly = [...annotatedTools()].filter(([, isRead]) => isRead).map(([name]) => name);
+  assert.deepEqual(
+    readOnly.sort(), READ_TOOLS.slice().sort(),
+    "ANNOTATIONS readOnlyHint disagrees with READ_TOOLS",
+  );
 });
