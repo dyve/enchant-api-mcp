@@ -6,7 +6,7 @@ MCP server for the [Enchant](https://enchant.com) help desk REST API. Enables Cl
 
 ## Requirements
 
-- Node.js 18+
+- Node.js 20 or newer
 
 ## Setup
 
@@ -76,7 +76,7 @@ claude mcp add enchant -- npx enchant-api-mcp
 | `ENCHANT_SITE` | Your Enchant subdomain (e.g. `mycompany` for `mycompany.enchant.com`) |
 | `ENCHANT_USER_EMAIL` | Your Enchant user email — used to identify "you" for message attribution |
 
-Set these in `~/.enchant-api-mcp.env` or as regular environment variables (env vars take precedence). The server verifies `ENCHANT_USER_EMAIL` against the users list at startup and exits with a clear error if it doesn't match any known user.
+Set these in `~/.enchant-api-mcp.env` or as regular environment variables (env vars take precedence). `ENCHANT_TOKEN` and `ENCHANT_SITE` are checked at startup and the server exits if either is missing. `ENCHANT_USER_EMAIL` is resolved against the users list on the first tool call that needs it, and a mismatch is reported as a tool error naming the users it did find.
 
 These three names are exact and are the only variables the server reads. In particular there is no `ENCHANT_API_KEY` — a value stored under that name is silently ignored, and the server will exit reporting a missing `ENCHANT_TOKEN`.
 
@@ -191,3 +191,34 @@ Always check `page.has_more` before assuming you have the complete list. Pass `p
 ## Rate limiting
 
 Enchant allows 100 credits/minute (1 credit per request) with a burst of 6 requests/second. The server does not retry automatically — if you receive a rate limit error, wait before retrying.
+
+## Troubleshooting
+
+### "Connection closed" / server shows as failed
+
+Almost always means the process never started. Check, in order:
+
+**`node` or `npx` is not on the host's PATH.** GUI apps do not inherit your shell's
+PATH. If Node came from Homebrew, a config that says `"command": "node"` works in a
+terminal and fails inside Claude Desktop. Use an absolute path:
+
+```json
+{
+  "mcpServers": {
+    "enchant": {
+      "command": "/opt/homebrew/bin/node",
+      "args": ["/path/to/enchant-api-mcp/src/index.js"]
+    }
+  }
+}
+```
+
+Run `which node` to find yours. The same applies to `npx`.
+
+**Credentials are missing.** The server exits when `ENCHANT_TOKEN` or `ENCHANT_SITE`
+is unset. Run it directly to see the message: `node src/index.js` prints the error
+and exits; a working server instead sits waiting on stdin.
+
+Enchant being slow or unreachable does *not* cause this: the server makes no network
+call before it starts accepting requests, so an API problem surfaces as a tool error
+rather than a failed launch.

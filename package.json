@@ -3,6 +3,9 @@
   "version": "1.0.0",
   "description": "MCP server for the Enchant help desk REST API",
   "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "start": "node src/index.js",
     "test": "node --test"
